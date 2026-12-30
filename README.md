@@ -15,12 +15,15 @@ El panel inicial ofrece seis vistas y conserva el monitor por aplicación en otr
   Permite asignar nombres y notas y reconocer identidades para futuras sesiones.
   El descubrimiento explícito envía un ping por host de una subred local y lee la
   caché de vecinos; no instala agentes ni cambia el router. No identifica fabricantes.
-- **Puertos:** distribución de puertos de destino observados y comprobación TCP
-  optativa de 12 puertos comunes contra un único equipo LAN. Distingue abierto,
-  cerrado y sin respuesta; un número de puerto sólo sugiere el servicio.
+- **Puertos:** distribución de puertos de destino observados y escaneo TCP activo
+  bajo demanda contra un único equipo LAN. Perfiles acotados (12 comunes / Top 100
+  extendido / personalizado limitado a 1024 puertos). Distingue abierto, cerrado y
+  sin respuesta; un puerto abierto indica exposición, no vulnerabilidad confirmada.
+
 - **DNS:** consultas/respuestas visibles por cliente. No descifra HTTPS ni DNS cifrado
   y no revela rutas, contraseñas o páginas visitadas.
-- **Auditoría y parches:** comprobaciones TCP/HTTP/TLS por equipo, evidencia y acciones
+- **Auditoría y parches:** comprobaciones TCP/HTTP/TLS por equipo, huella de servicio
+  (producto y versión), CVE candidatos por CPE y evidencia y acciones
   de remediación con seguimiento manual y comparación al repetir las pruebas.
 - **Alertas:** equipo LAN con actividad de origen todavía no reconocido, cambio de MAC,
   al menos 20 puertos TCP SYN sin ACK al mismo destino en 10 segundos y uso habitual
@@ -36,9 +39,10 @@ Consulta las [limitaciones de captura en redes conmutadas de Wireshark](https://
 
 Las acciones activas sólo se ejecutan al pulsar sus botones. El descubrimiento permite
 subredes IPv4 privadas conectadas localmente de hasta 256 direcciones, con 16 tareas
-paralelas y tiempo límite por ping. La comprobación TCP usa un equipo y 12 puertos
-fijos, sin autenticación ni explotación. Ambas tareas tienen progreso y cancelación;
-pueden dejar registros en los equipos y la comprobación puede generar alertas propias.
+paralelas y tiempo límite por ping. El escaneo TCP usa un equipo y perfiles acotados
+(12/Top 100/personalizado hasta 1024 puertos), sin autenticación ni explotación. Ambas
+tareas tienen progreso y cancelación; pueden dejar registros en los equipos y el escaneo
+puede generar alertas propias.
 No hay sondeos automáticos al abrir el panel. Los equipos aislados o que no contesten
 ICMP pueden faltar; una entrada de caché ARP no prueba que un equipo siga conectado.
 
@@ -95,28 +99,45 @@ el contexto de red al iniciar, igual que para descubrimiento y comprobación de 
 Pruebas incluidas, sin instalar herramientas adicionales:
 
 - Conexión TCP a 21, 22, 23, 80, 139, 443, 445, 3389, 5900, 8080 y 8443.
-- Exposición a revisar de FTP, Telnet, NetBIOS, SMB, RDP y VNC estimados por puerto.
-  No se confirma protocolo, versión, autenticación ni CVE a partir del puerto.
+- Huella en los puertos abiertos: banner de SSH, FTP, Telnet, SMTP y VNC; `GET /`
+  acotado para título HTML y `Server`/`X-Powered-By`; certificado TLS (CN, emisor,
+  SAN y caducidad); versiones TLS aceptadas; y una negociación SMB sin sesión para
+  detectar SMBv1 y si la firma es obligatoria. El número de puerto sólo estima el
+  servicio: producto y versión se atribuyen únicamente si el servicio los declara.
 - `HEAD /` en 80/8080 y HTTPS en 443/8443: redirección a HTTPS observada,
   `nosniff`, política anti-framing y HSTS cuando corresponde a HTML y a nombre DNS.
   Un puerto de administración puede requerir una excepción justificada a estas recomendaciones.
 - Validación TLS con las CA de Python y el nombre/IP indicados; versión, cifrado y
   huella del certificado cuando la validación tiene éxito. Un certificado privado,
   un nombre incorrecto o falta de CA interna pueden producir un hallazgo sin que
-  exista una vulnerabilidad explotable. La auditoría no enumera cifrados débiles ni
-  confirma que TLS antiguo esté deshabilitado.
+  exista una vulnerabilidad explotable.
+- Correlación opcional con NVD: el producto/versión reconocido se convierte en un CPE
+  candidato y se consulta la API 2.0. Los resultados se ordenan por catálogo KEV,
+  referencia a Exploit-DB y CVSS. Sigue siendo un candidato por versión: no confirma
+  que el servicio sea explotable ni sustituye una validación autenticada. Sin
+  `NVD_API_KEY` se consultan como máximo 3 CPE por auditoría (límite público de
+  5 peticiones/30 s); `NETSENTINEL_OFFLINE=1` desactiva la consulta. Un fallo de NVD
+  se indica en el informe y no se interpreta como ausencia de vulnerabilidades.
+  En Ubuntu, Debian o imágenes con parches retroportados, la versión del banner puede
+  no reflejar los CVE ya corregidos: confirma con el gestor de paquetes del equipo.
 
 Son comprobaciones no destructivas, pero generan tráfico. No ejecutan exploits,
-no autentican, no prueban credenciales, no siguen redirecciones y no envían datos
-fuera de la IP seleccionada. En HTTP sólo se inspeccionan hasta 16 KiB de cabeceras;
-no se conserva cuerpo, Set-Cookie ni Authorization. Si falla la validación del
-certificado, la inspección de cabeceras HTTPS usa una conexión local separada sin
-validación; no convierte el certificado en confiable ni cambia el sistema.
+no autentican, no prueban credenciales, no siguen redirecciones y no envían la IP
+ni datos del equipo al exterior: si la correlación CVE está activa, sólo el CPE
+(producto y versión) se consulta a NVD. La negociación SMB no abre sesión ni envía
+credenciales.
+En HTTP se inspeccionan hasta 16 KiB de cabeceras y, en una petición separada, hasta
+64 KiB de cuerpo para extraer sólo el título; no se conserva cuerpo, Set-Cookie ni
+Authorization. Si falla la validación del certificado, la inspección de cabeceras
+HTTPS usa una conexión local separada sin validación; no convierte el certificado
+en confiable ni cambia el sistema.
 
-Cada hallazgo muestra regla, prioridad orientativa (no CVSS), confianza, evidencia,
-referencia y recomendación. Un campo **No evaluable** significa que la prueba no
-pudo concluir. Un puerto abierto o un banner no equivalen a una vulnerabilidad CVE;
-no se consulta una base de CVE ni se atribuyen vulnerabilidades a versiones supuestas.
+Cada hallazgo muestra regla, prioridad orientativa, confianza, evidencia, referencia
+y recomendación. Para CVE la prioridad se deriva de CVSS, del catálogo KEV y de
+referencias públicas de exploit; la confianza indica si es candidato por versión,
+KEV o exploit referenciado. Un campo **No evaluable** significa que la prueba no
+pudo concluir. Un puerto abierto, un banner o un CPE no equivalen por sí solos a
+una vulnerabilidad confirmada ni a un exploit funcional.
 
 Puedes anotar **Pendiente**, **En progreso**, **Mitigado por usuario** o **Falso positivo
 / aceptado**, con una nota de trabajo. La herramienta no instala parches ni modifica

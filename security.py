@@ -20,7 +20,58 @@ from audit import AUDIT_PORTS, validate_hostname, run_audit, reconcile
 
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 CHECK_PORTS = (21, 22, 23, 53, 80, 139, 443, 445, 3389, 5900, 8080, 8443)
-SERVICES = {21:'FTP',22:'SSH',23:'Telnet',53:'DNS',80:'HTTP',139:'NetBIOS',443:'HTTPS',445:'SMB',3389:'RDP',5900:'VNC',8080:'HTTP alternativo',8443:'HTTPS alternativo',123:'NTP',5353:'mDNS',1900:'SSDP'}
+def port_profiles():
+    return {
+        'Comunes (12)': tuple(CHECK_PORTS),
+        'Extendidos (Top 100)': (
+            21,22,23,25,53,80,110,111,135,139,143,443,445,465,587,993,995,1433,1521,1723,3306,
+            3389,5900,6379,8080,8443,27017,20,69,88,123,137,138,161,389,636,3268,3269,2049,5432,
+            5672,5901,5985,5986,8000,8008,8081,8888,9000,9090,9200,9418,11211,15672,27018,27019,
+            5000,5001,1883,8883,2375,2376,6443,10250,3000,3001,4444,5060,554,631,873,1194,2048,
+            2082,2083,2086,2087,2095,2096,3128,3690,4443,4899,50000,2222,5357,9100,49152,49153,49154
+        ),
+    }
+
+PORT_PROFILES = port_profiles()
+SERVICES = {21:'FTP',22:'SSH',23:'Telnet',53:'DNS',80:'HTTP',135:'RPC',139:'NetBIOS',443:'HTTPS',445:'SMB',1433:'SQL Server',3306:'MySQL',3389:'RDP',5900:'VNC',6379:'Redis',8080:'HTTP alternativo',8443:'HTTPS alternativo',27017:'MongoDB',123:'NTP',5353:'mDNS',1900:'SSDP'}
+PORT_RISKS = {
+    21: ('Revisar', 'FTP: servicio sin cifrado habitual; verifica si es necesario.'),
+    23: ('Revisar', 'Telnet: servicio sin cifrado habitual; prefiere SSH.'),
+    135: ('Revisar', 'RPC: superficie de administración Windows; limita exposición.'),
+    139: ('Revisar', 'NetBIOS: exposición heredada; deshabilita si no se usa.'),
+    445: ('Revisar', 'SMB: verifica parches, SMBv1 deshabilitado y acceso limitado.'),
+    1433: ('Revisar', 'SQL Server: base de datos expuesta; restringe acceso de red.'),
+    3306: ('Revisar', 'MySQL: base de datos expuesta; restringe acceso de red.'),
+    3389: ('Revisar', 'RDP: acceso remoto; verifica NLA, parches y restricciones.'),
+    5900: ('Revisar', 'VNC: acceso remoto; verifica autenticación y cifrado.'),
+    6379: ('Revisar', 'Redis: servicio sensible; no debe quedar expuesto sin control.'),
+    27017: ('Revisar', 'MongoDB: base de datos expuesta; restringe acceso de red.'),
+}
+PORT_ATTACKS = {
+    21: ['Fuerza bruta de credenciales', 'Captura de credenciales/tráfico en claro', 'Abuso de acceso anónimo si existe'],
+    22: ['Fuerza bruta de credenciales', 'Uso de claves débiles o configuración SSH insegura'],
+    23: ['Captura de credenciales en claro', 'Secuestro de sesión', 'Movimiento lateral'],
+    25: ['Abuso de relay/spam si está mal configurado', 'Enumeración de usuarios'],
+    53: ['Amplificación/abuso DNS si es recursivo abierto', 'Exposición de zona o información interna'],
+    80: ['Explotación de vulnerabilidades web', 'Robo de sesión por falta de HTTPS', 'Fuerza bruta en paneles'],
+    110: ['Captura de credenciales en claro', 'Fuerza bruta de buzones'],
+    135: ['Enumeración RPC', 'Explotación de vulnerabilidades de servicios Windows expuestos'],
+    139: ['Enumeración NetBIOS', 'Exposición de información del sistema'],
+    143: ['Captura de credenciales en claro', 'Fuerza bruta de buzones'],
+    443: ['Explotación de vulnerabilidades web/TLS', 'Ataques a aplicaciones detrás de HTTPS'],
+    445: ['Movimiento lateral', 'Ransomware/worms si SMB vulnerable', 'Fuerza bruta o abuso de recursos compartidos'],
+    1433: ['Fuerza bruta SQL', 'Exfiltración/modificación de datos si credenciales débiles'],
+    1521: ['Fuerza bruta de base de datos', 'Abuso de servicios Oracle expuestos'],
+    3306: ['Fuerza bruta MySQL', 'Exfiltración/modificación de datos por credenciales débiles'],
+    3389: ['Fuerza bruta RDP', 'Explotación de vulnerabilidades RDP', 'Acceso remoto no autorizado'],
+    5432: ['Fuerza bruta PostgreSQL', 'Exposición de base de datos por configuración débil'],
+    5900: ['Fuerza bruta VNC', 'Acceso remoto no autorizado por autenticación/cifrado débil'],
+    6379: ['Acceso no autenticado a datos', 'Abuso de configuración insegura para impacto en el host'],
+    8080: ['Explotación de apps/admin panels web', 'Acceso a servicios internos mal protegidos'],
+    8443: ['Explotación de apps/admin panels web', 'Ataques a interfaces de administración HTTPS'],
+    27017: ['Acceso no autorizado a datos', 'Exfiltración/borrado por autenticación débil'],
+}
+EXPOSURE_LEVELS = ['Muy expuesto', 'Expuesto', 'Moderado', 'Bajo', 'Sin exposición observada']
 
 
 def local_networks():
@@ -84,6 +135,13 @@ class NetworkSecurity:
         self._cancel = threading.Event()
         self.job_status = dict(running=False, message='Sin tareas activas', progress=0, total=0, error=None)
         self.port_results = []
+        self._custom_port_profiles = {}
+        self.port_scans = OrderedDict()
+        self.auto_scan_enabled = True
+        self.auto_scan_interval = 300
+        self.auto_scan_max_hosts = 8
+        self._last_auto_scan = 0.0
+        self._auto_scan_cursor = 0
         self.audit_reports = OrderedDict(
             (report['ip'], report) for report in self.registry.list_audits()
         )
@@ -97,15 +155,49 @@ class NetworkSecurity:
             self._networks, self._own = networks, own
             for row in self.devices.values():
                 row['Tipo'] = 'Este equipo' if row['IP'] in own else 'LAN' if self.is_lan(row['IP']) else 'Externo'
+        self._maybe_auto_scan()
+
+    def _exposure_for_ip(self, ip):
+        scan = self.port_scans.get(ip, {})
+        open_rows = [r for r in scan.get('results', []) if r.get('Estado') == 'Abierto']
+        ports = sorted({int(r['Puerto']) for r in open_rows})
+        score = 0
+        attacks = []
+        for port in ports:
+            if port in PORT_RISKS:
+                score += 30
+            elif port in (22, 25, 53, 80, 110, 143, 443, 8080, 8443):
+                score += 12
+            else:
+                score += 6
+            for attack in PORT_ATTACKS.get(port, [f'Exposición del servicio en puerto {port}; validar autenticación/parcheo']):
+                if attack not in attacks:
+                    attacks.append(attack)
+        score += max(0, len(ports) - 3) * 3
+        score = min(100, score)
+        if not ports:
+            level = 'Sin exposición observada'
+        elif score >= 70 or any(p in (23, 445, 3389, 6379, 27017) for p in ports):
+            level = 'Muy expuesto'
+        elif score >= 40 or len(ports) >= 4:
+            level = 'Expuesto'
+        elif score >= 15:
+            level = 'Moderado'
+        else:
+            level = 'Bajo'
+        return dict(level=level, score=score, open_ports=ports, attacks=attacks[:8], scan=scan)
 
     def _metadata(self, row):
         address = ipaddress.ip_address(row['IP'])
         network = next((net for net in sorted(self._networks, key=lambda net: -net.prefixlen)
                         if net.version == address.version and address in net), None)
         record = self.registry.get(str(network), row['IP'], row['MAC']) if network else None
+        exposure = self._exposure_for_ip(row['IP'])
         return dict(Nombre=record['name'] if record else '', Notas=record['notes'] if record else '',
                     Reconocido=bool(record and record['recognized']), Subred=str(network) if network else '',
-                    Identificacion='MAC + subred' if row['MAC'] else 'Sólo IP (débil)')
+                    Identificacion='MAC + subred' if row['MAC'] else 'Sólo IP (débil)',
+                    Exposicion=exposure['level'], Riesgo_score=exposure['score'],
+                    Puertos_abiertos=exposure['open_ports'], Posibles_ataques=exposure['attacks'])
 
     def save_device(self, ip, name, notes='', recognized=False):
         with self.lock:
@@ -224,8 +316,9 @@ class NetworkSecurity:
                     self._syn.popitem(last=False)
                 if len(ports) >= 20:
                     self._alert('Posible barrido TCP', src, 'Revisar', f'{len(ports)} puertos de {dst} en 10 s; verifica si es una herramienta autorizada.')
-            if dport in (21, 23) and self.is_lan(src):
-                self._alert('Servicio sin cifrado habitual', src, 'Revisar', f'Tráfico hacia {dst}:{dport} ({SERVICES[dport]}). El puerto no confirma contenido ni vulnerabilidad.')
+            if dport in PORT_RISKS and self.is_lan(src):
+                sev, msg = PORT_RISKS[dport]
+                self._alert('Servicio sensible observado', src, sev, f'Tráfico hacia {dst}:{dport} ({SERVICES.get(dport, dport)}). {msg} El puerto no confirma contenido ni vulnerabilidad.')
 
     def observe_dns(self, client, domain, response):
         with self.lock:
@@ -237,10 +330,14 @@ class NetworkSecurity:
             now = time.time()
             devices = [dict(row, **self._metadata(row), Presencia_reciente=bool(row['Confirmado'] and now-row['Confirmado'] < 120))
                        for row in self.devices.values()]
+            port_scans = {ip: copy.deepcopy(scan) for ip, scan in self.port_scans.items()}
             return dict(devices=devices, connections=[dict(r) for r in self.connections.values()],
                         dns=[dict(r) for r in self.dns], alerts=[dict(r) for r in self.alerts], job=dict(self.job_status),
                         ports=[dict(r) for r in self.port_results], registry=self.registry.list_records(),
-                        registry_error=self.registry.error, audits=copy.deepcopy(list(self.audit_reports.values())))
+                        registry_error=self.registry.error, audits=copy.deepcopy(list(self.audit_reports.values())),
+                        port_scans=port_scans, auto_scan=dict(enabled=self.auto_scan_enabled,
+                        interval=self.auto_scan_interval, max_hosts=self.auto_scan_max_hosts,
+                        last=self._last_auto_scan))
 
     def _launch(self, target, total):
         with self.lock:
@@ -278,6 +375,9 @@ class NetworkSecurity:
             self._syn.clear()
             self._dedup.clear()
             self.port_results.clear()
+            self.port_scans.clear()
+            self._last_auto_scan = 0.0
+            self._auto_scan_cursor = 0
             self.audit_reports.clear()
             self.job_status = dict(running=False, message='Sin tareas activas', progress=0, total=0, error=None)
             return True
@@ -318,34 +418,127 @@ class NetworkSecurity:
                     self.observe_device(ip, mac, 'Caché de vecinos (no confirma presencia actual)')
         return self._launch(discover, len(hosts))
 
-    def start_port_check(self, ip):
+    def set_auto_scan(self, enabled=None, interval=None, max_hosts=None):
+        with self.lock:
+            if enabled is not None:
+                self.auto_scan_enabled = bool(enabled)
+            if interval is not None:
+                self.auto_scan_interval = max(60, min(3600, int(interval)))
+            if max_hosts is not None:
+                self.auto_scan_max_hosts = max(1, min(32, int(max_hosts)))
+
+    def _auto_scan_targets(self):
+        now = time.time()
+        candidates = []
+        for ip, row in self.devices.items():
+            if row.get('Tipo') != 'LAN' or ip in self._own or not self.is_lan(ip):
+                continue
+            scan = self.port_scans.get(ip)
+            age = now - scan['finished'] if scan and scan.get('finished') else float('inf')
+            candidates.append((0 if scan is None else 1, age, ip))
+        candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
+        ordered = [ip for _, _, ip in candidates]
+        if not ordered:
+            return []
+        start = self._auto_scan_cursor % len(ordered)
+        rotated = ordered[start:] + ordered[:start]
+        selected = rotated[:self.auto_scan_max_hosts]
+        self._auto_scan_cursor = (start + len(selected)) % max(len(ordered), 1)
+        return selected
+
+    def _maybe_auto_scan(self):
+        with self.lock:
+            if not self.auto_scan_enabled or (self._job and self._job.is_alive()):
+                return False
+            if time.time() - self._last_auto_scan < self.auto_scan_interval:
+                return False
+            targets = self._auto_scan_targets()
+            if not targets:
+                return False
+            self._last_auto_scan = time.time()
+        return self.start_port_scan(targets, profile='Comunes (12)', reason='auto')
+
+    def start_port_check(self, ip, profile='Extendidos (Top 100)', ports=None):
+        return self.start_port_scan([ip], profile=profile, ports=ports, reason='manual')
+
+    def start_port_scan(self, ips, profile='Extendidos (Top 100)', ports=None, reason='manual'):
         self.refresh_context()
-        address = ipaddress.IPv4Address(ip)
-        if not self.is_lan(ip) or not any(address in n for n in PRIVATE):
-            raise ValueError('Elige una IP privada de una red local conectada.')
+        profiles = port_profiles()
+        profiles.update(getattr(self, '_custom_port_profiles', {}))
+        targets = []
+        for ip in ips:
+            address = ipaddress.IPv4Address(ip)
+            if not self.is_lan(str(address)) or not any(address in n for n in PRIVATE) or str(address) in self._own:
+                if reason != 'auto':
+                    raise ValueError('Elige IPs privadas LAN observadas.')
+                continue
+            targets.append(str(address))
+        targets = list(dict.fromkeys(targets))
+        if not targets:
+            if reason == 'auto':
+                return False
+            raise ValueError('No hay equipos LAN válidos para escanear.')
+        selected_ports = ports if ports is not None else profiles.get(profile)
+        if not selected_ports:
+            raise ValueError('Selecciona un perfil de escaneo válido.')
+        selected_ports = list(dict.fromkeys(int(p) for p in selected_ports))
+        if not selected_ports:
+            raise ValueError('Selecciona al menos un puerto.')
+        if len(selected_ports) > 1024:
+            raise ValueError('El escaneo está limitado a 1024 puertos por ejecución para evitar impacto en la red.')
+        total = len(targets) * len(selected_ports)
+
+        def probe(ip, port):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.35)
+                    code = sock.connect_ex((ip, port))
+                state = 'Abierto' if code == 0 else 'Cerrado' if code in (errno.ECONNREFUSED, 10061) else 'Sin respuesta / filtrado'
+            except OSError:
+                state = 'Sin respuesta / error'
+            service = SERVICES.get(port, f'TCP/{port}')
+            risk = PORT_RISKS.get(port, ('Info', 'Puerto abierto observado; valida servicio y necesidad.'))
+            attacks = PORT_ATTACKS.get(port, ['Validar exposición, autenticación y parches del servicio.']) if state == 'Abierto' else []
+            return dict(IP=ip, Puerto=port, Servicio=service, Estado=state, Riesgo=risk[0] if state == 'Abierto' else '',
+                        Nota=risk[1] if state == 'Abierto' else '', Posibles_ataques=attacks, Hora=time.time())
+
         def check():
+            batch = []
             with self.lock:
                 self.port_results = []
-                self.job_status['message'] = f'Comprobación TCP de {ip}'
-            for port in CHECK_PORTS:
-                if self._cancel.is_set():
-                    return
-                try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                        sock.settimeout(0.4)
-                        code = sock.connect_ex((str(address), port))
-                    state = 'Abierto' if code == 0 else 'Cerrado' if code in (errno.ECONNREFUSED, 10061) else 'Sin respuesta / filtrado'
-                except OSError:
-                    state = 'Sin respuesta / error'
-                with self.lock:
-                    self.port_results.append(dict(IP=ip, Puerto=port, Servicio=SERVICES[port], Estado=state, Hora=time.time()))
-                    self.job_status['progress'] += 1
-        return self._launch(check, len(CHECK_PORTS))
+                label = 'automático' if reason == 'auto' else 'manual'
+                self.job_status['message'] = f'Escaneo TCP {label} ({profile}) {len(targets)} host(s)'
+            with ThreadPoolExecutor(max_workers=64) as pool:
+                futures = [pool.submit(probe, ip, port) for ip in targets for port in selected_ports]
+                for future in futures:
+                    if self._cancel.is_set():
+                        break
+                    row = future.result()
+                    with self.lock:
+                        batch.append(row)
+                        self.port_results.append(row)
+                        self.job_status['progress'] += 1
+                        if row['Estado'] == 'Abierto' and row['Puerto'] in PORT_RISKS:
+                            sev, msg = PORT_RISKS[row['Puerto']]
+                            self._alert('Puerto sensible expuesto', f"{row['IP']}:{row['Puerto']}", sev,
+                                        f"{row['IP']}:{row['Puerto']} {row['Servicio']}. {msg}")
+            with self.lock:
+                finished = time.time()
+                by_ip = {ip: [] for ip in targets}
+                for row in batch:
+                    by_ip.setdefault(row['IP'], []).append(row)
+                for ip, results in by_ip.items():
+                    open_rows = [r for r in results if r['Estado'] == 'Abierto']
+                    self.port_scans[ip] = dict(ip=ip, profile=profile, reason=reason, started=finished, finished=finished,
+                                               total=len(selected_ports), open_count=len(open_rows), results=results)
+                    self.port_scans[ip]['exposure'] = self._exposure_for_ip(ip)
+                self._last_auto_scan = finished if reason == 'auto' else self._last_auto_scan
+        return self._launch(check, total)
 
     def export_json(self):
         return json.dumps(self.snapshot(), ensure_ascii=False, indent=2)
 
-    def start_audit(self, ip, hostname=''):
+    def start_audit(self, ip, hostname='', cve=True):
         self.refresh_context()
         address = ipaddress.IPv4Address(ip)
         hostname = validate_hostname(hostname)
@@ -364,7 +557,7 @@ class NetworkSecurity:
         def check():
             with self.lock:
                 self.job_status['message'] = f'Auditando {ip}'
-            result = run_audit(ip, hostname, self._cancel, progress)
+            result = run_audit(ip, hostname, self._cancel, progress, cve=cve)
             with self.lock:
                 previous = self.audit_reports.get(ip)
                 if previous and (previous.get('identity') != identity or previous.get('hostname') != hostname):

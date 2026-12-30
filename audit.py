@@ -12,11 +12,15 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import cvefeed
+import fingerprint
+
 AUDIT_PORTS = (21, 22, 23, 80, 139, 443, 445, 3389, 5900, 8080, 8443)
 HTTP_PORTS = (80, 8080)
 TLS_PORTS = (443, 8443)
 TIMEOUT = 1.0
 MAX_HEADERS = 16384
+NVD = cvefeed.NvdClient()
 TLS_REFERENCE = 'https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html'
 HTTP_REFERENCE = 'https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html'
 
@@ -133,11 +137,13 @@ def tls_probe(ip, port, hostname=''):
                         fingerprint=hashlib.sha256(stream.getpeercert(binary_form=True)).hexdigest())
 
 
-def run_audit(ip, hostname='', cancel=None, progress=None, ports=AUDIT_PORTS):
+def run_audit(ip, hostname='', cancel=None, progress=None, ports=AUDIT_PORTS, cve=True, nvd=None):
     ip = str(ipaddress.ip_address(ip))
     hostname = validate_hostname(hostname)
     report = dict(id=uuid.uuid4().hex, ip=ip, hostname=hostname, started=time.time(),
-                  finished=None, cancelled=False, checks=[], findings=[], completed_groups=[])
+                  finished=None, cancelled=False, checks=[], findings=[], completed_groups=[],
+                  services=[], cpes=[], cve=None)
+    open_ports = []
     exposures = {21:('FTP', 'Desactiva FTP si no es necesario o usa SFTP/FTPS; comprueba la configuración real.'),
                  23:('Telnet', 'Sustituye Telnet por SSH y restringe el acceso de administración.'),
                  139:('NetBIOS', 'Deshabilita NetBIOS si no se utiliza y restringe el servicio por firewall.'),
@@ -157,6 +163,7 @@ def run_audit(ip, hostname='', cancel=None, progress=None, ports=AUDIT_PORTS):
         except OSError as exc:
             report['checks'].append(dict(Puerto=port, Prueba='TCP', Estado='No evaluable', Detalle=str(exc)[:300]))
         else:
+            open_ports.append(port)
             report['completed_groups'].append(group)
             report['checks'].append(dict(Puerto=port, Prueba='TCP', Estado='Abierto', Detalle='Conexión TCP establecida; no identifica versión ni vulnerabilidad.'))
             if port in exposures:
@@ -193,6 +200,27 @@ def run_audit(ip, hostname='', cancel=None, progress=None, ports=AUDIT_PORTS):
                     report['checks'].append(dict(Puerto=port, Prueba='HTTP HEAD /', Estado='No evaluable', Detalle=str(exc)[:300]))
         if progress:
             progress(port)
+    if open_ports and not (cancel and cancel.is_set()):
+        fp = fingerprint.fingerprint_host(ip, open_ports, hostname, cancel)
+        report['services'] = fp['services']
+        report['cpes'] = fp['cpes']
+        report['completed_groups'].extend(fp['completed'])
+        for issue in fp['issues']:
+            report['findings'].append(finding(ip, issue['Puerto'], issue['Regla'], issue['Prioridad'],
+                issue['Evidencia'], issue['Recomendacion'], issue['Grupo'],
+                confidence=issue.get('Confianza', 'Comprobación directa'),
+                reference=issue.get('Referencia', '')))
+        if cve:
+            cve_report = cvefeed.cve_issues(ip, fp['cpes'], nvd or NVD, cancel)
+            for issue in cve_report['issues']:
+                report['findings'].append(finding(ip, issue['Puerto'], issue['Regla'], issue['Prioridad'],
+                    issue['Evidencia'], issue['Recomendacion'], issue['Grupo'],
+                    confidence=issue['Confianza'], reference=issue['Referencia']))
+            report['cve'] = {key: cve_report[key] for key in
+                             ('status', 'consulted', 'offered', 'total', 'truncated', 'ports', 'ids')}
+        else:
+            report['cve'] = dict(status='disabled', consulted=0, offered=len(fp['cpes']),
+                                 total=0, truncated=False, ports=[], ids=[])
     report['cancelled'] = report['cancelled'] or bool(cancel and cancel.is_set())
     report['finished'] = time.time()
     return report
@@ -201,12 +229,24 @@ def run_audit(ip, hostname='', cancel=None, progress=None, ports=AUDIT_PORTS):
 def reconcile(previous, current):
     """Un servicio inaccesible nunca se convierte automáticamente en 'parchado'."""
     findings = {row['ID']: dict(row) for row in current['findings']}
+    cve = current.get('cve') or {}
+    cve_ports = {str(port) for port in (cve.get('ports') or [])}
+    cve_ids = set(cve.get('ids') or [])
     for row in (previous or {}).get('findings', []):
         if row['ID'] in findings:
             findings[row['ID']].update(Gestion=row.get('Gestion', 'Pendiente'), Nota=row.get('Nota', ''))
+            continue
+        copy = dict(row)
+        if row['Grupo'].startswith('cve:'):
+            identifier = re.search(r'CVE-\d{4}-\d{4,}', row['Regla'])
+            port = row['Grupo'].split(':', 1)[1]
+            if port in cve_ports and identifier:
+                copy['Verificacion'] = ('Detectado' if identifier.group(0) in cve_ids
+                                        else 'No observado en reauditoría')
+            else:
+                copy['Verificacion'] = 'Sin verificar en reauditoría'
         else:
-            copy = dict(row)
             copy['Verificacion'] = ('No observado en reauditoría' if row['Grupo'] in current['completed_groups']
                                     else 'Sin verificar en reauditoría')
-            findings[row['ID']] = copy
+        findings[row['ID']] = copy
     return dict(current, findings=list(findings.values())[:128])

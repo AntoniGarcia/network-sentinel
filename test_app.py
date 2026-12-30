@@ -66,6 +66,30 @@ class DashboardTests(unittest.TestCase):
         finally:
             monitor.stop()
 
+    def test_audit_service_fingerprint_and_cve_view(self):
+        monitor = BandwidthMonitor()
+        monitor.security._networks = [ipaddress.ip_network('192.168.1.0/24')]
+        monitor.security.observe_device('192.168.1.10')
+        report = run_audit('192.168.1.10', ports=())
+        report['services'] = [dict(Puerto=22, Servicio='SSH', Vendor='openbsd', Producto='openssh',
+                                   Version='9.6', Detalle='SSH 2.0 · OpenSSH_9.6')]
+        report['cpes'] = [dict(cpe='cpe:2.3:a:openbsd:openssh:9.6:*:*:*:*:*:*:*', Puerto=22,
+                               Producto='openssh', Version='9.6', Evidencia='SSH')]
+        report['cve'] = dict(status='ok', consulted=1, offered=1, total=1, truncated=False)
+        report['findings'] = [finding('192.168.1.10', 22, 'CVE candidato CVE-2024-9999 · openssh 9.6',
+                                      'Crítica', 'evidencia', 'actualiza', 'cve:22',
+                                      confidence='CVE candidato por versión, no confirmado',
+                                      reference='https://nvd.nist.gov/vuln/detail/CVE-2024-9999')]
+        monitor.security.audit_reports['192.168.1.10'] = report
+        diagnosis = dict(ok=False, path=None, interfaces=[], error='Prueba sin captura')
+        try:
+            with patch('capture.capture_diagnostics', return_value=diagnosis), patch('capture.BandwidthMonitor', return_value=monitor):
+                app = AppTest.from_file('app.py').run(timeout=15)
+                self.assertEqual(len(app.exception), 0)
+                self.assertTrue(app.checkbox(key="audit_cve").value)
+        finally:
+            monitor.stop()
+
     def test_populated_security_panel_and_filters(self):
         monitor = BandwidthMonitor()
         monitor.security.observe_packet('192.168.1.10','1.1.1.1',50000,443,'tcp',1200)

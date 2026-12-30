@@ -103,11 +103,29 @@ class SecurityTests(unittest.TestCase):
             port = server.getsockname()[1]
             # Evita red externa; valida connect_ex contra un listener real de loopback.
             fake_private = [__import__('ipaddress').ip_network('127.0.0.0/8')]
-            with patch('security.CHECK_PORTS',(port,)), patch.dict('security.SERVICES',{port:'Test'}), patch('security.PRIVATE',fake_private), patch.object(self.engine, 'refresh_context'):
-                self.assertTrue(self.engine.start_port_check('127.0.0.1'))
+            with patch('security.port_profiles', return_value={'Test': (port,)}), patch.dict('security.SERVICES',{port:'Test'}), patch('security.PRIVATE',fake_private), patch.object(self.engine, 'refresh_context'):
+                self.assertTrue(self.engine.start_port_check('127.0.0.1', 'Test'))
                 self.engine._job.join(timeout=3)
             self.assertFalse(self.engine.snapshot()['job']['running'])
-            self.assertEqual(self.engine.snapshot()['ports'][0]['Estado'],'Abierto')
+            row = self.engine.snapshot()['ports'][0]
+            self.assertEqual(row['Estado'],'Abierto')
+            self.assertEqual(row['Puerto'], port)
+
+    def test_port_check_custom_ports_limited_and_alerts(self):
+        self.engine._networks = [__import__('ipaddress').ip_network('127.0.0.0/8')]
+        fake_private = [__import__('ipaddress').ip_network('127.0.0.0/8')]
+        with patch('security.PRIVATE', fake_private), patch.object(self.engine, 'refresh_context'):
+            with self.assertRaises(ValueError):
+                self.engine.start_port_check('127.0.0.1', 'Personalizado', ports=list(range(1, 1026)))
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            with patch('security.PRIVATE', fake_private), patch('security.PORT_RISKS', {port: ('Revisar', 'Riesgo test')}), patch.dict('security.SERVICES', {port: 'Test'}), patch.object(self.engine, 'refresh_context'):
+                self.assertTrue(self.engine.start_port_check('127.0.0.1', 'Personalizado', ports=[port]))
+                self.engine._job.join(timeout=3)
+        alerts = self.engine.snapshot()['alerts']
+        self.assertTrue(any(a['Regla'] == 'Puerto sensible expuesto' for a in alerts))
 
     def test_discovery_does_not_duplicate_jobs_and_cancels(self):
         entered, release = threading.Event(), threading.Event()

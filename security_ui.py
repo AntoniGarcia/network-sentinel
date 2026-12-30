@@ -440,16 +440,27 @@ def render_security(monitor):
         with st.container(border=True):
             st.markdown("**:material/devices: Inventario LAN observado**")
             st.caption(
-                "Inventario pasivo y por descubrimiento local, no censo exhaustivo. "
-                "Una entrada ARP en caché puede ser antigua y una MAC no identifica por sí sola a una persona."
+                "Inventario pasivo y por descubrimiento local. La exposición se basa en escaneo TCP activo acotado; "
+                "'abierto' no confirma vulnerabilidad/CVE."
             )
             if lan:
+                exp_filter = st.multiselect(
+                    "Filtrar por exposición",
+                    ["Muy expuesto", "Expuesto", "Moderado", "Bajo", "Sin exposición observada"],
+                    default=["Muy expuesto", "Expuesto", "Moderado", "Bajo", "Sin exposición observada"],
+                    key="exposure_filter",
+                )
+                rows = [r for r in sorted(lan, key=lambda x: (-x.get("Riesgo_score", 0), x["IP"])) if r.get("Exposicion") in exp_filter]
                 st.dataframe(
-                    frame(sorted(lan, key=lambda r: r["IP"])),
+                    frame(rows),
                     hide_index=True,
                     width="stretch",
                     column_config={
                         "IP": st.column_config.TextColumn("IP", pinned=True),
+                        "Exposicion": st.column_config.TextColumn("Exposición"),
+                        "Riesgo_score": st.column_config.NumberColumn("Score", format="%d"),
+                        "Puertos_abiertos": st.column_config.ListColumn("Puertos abiertos"),
+                        "Posibles_ataques": st.column_config.ListColumn("Posibles ataques"),
                         "Reconocido": st.column_config.CheckboxColumn("Reconocido"),
                         "Presencia_reciente": st.column_config.CheckboxColumn("Activo"),
                         "Bytes": st.column_config.NumberColumn("Bytes", format="%d"),
@@ -595,6 +606,20 @@ def render_security(monitor):
                             st.error(str(exc), icon=":material/error:")
 
     with ports_tab:
+        with st.container(border=True):
+            a1, a2, a3, a4 = st.columns([3, 2, 2, 3], vertical_alignment="bottom")
+            with a1:
+                enabled = st.toggle("Escaneo automático de exposición", value=snap.get("auto_scan", {}).get("enabled", True), key="auto_scan_enabled")
+            with a2:
+                interval = st.number_input("Intervalo (s)", min_value=60, max_value=3600, value=int(snap.get("auto_scan", {}).get("interval", 300)), step=30, key="auto_scan_interval")
+            with a3:
+                max_hosts = st.number_input("Hosts/ciclo", min_value=1, max_value=32, value=int(snap.get("auto_scan", {}).get("max_hosts", 8)), step=1, key="auto_scan_hosts")
+            with a4:
+                if st.button("Aplicar auto-escaneo", icon=":material/tune:", key="apply_auto_scan", width="stretch"):
+                    engine.set_auto_scan(enabled=enabled, interval=interval, max_hosts=max_hosts)
+                    st.rerun()
+            st.caption("El auto-escaneo usa perfil Comunes (12) sobre dispositivos LAN observados, en lotes acotados. Es activo y puede generar logs/alertas en hosts.")
+
         counts = defaultdict(int)
         for row in snap["connections"]:
             counts[(row["Puerto_destino"], row["Protocolo"])] += row["Paquetes"]
@@ -615,16 +640,24 @@ def render_security(monitor):
                 )
         with p_probe:
             with st.container(border=True, height="stretch"):
-                st.markdown("**:material/troubleshoot: Comprobación activa TCP**")
+                st.markdown("**:material/troubleshoot: Escaneo de vulnerabilidades por puertos**")
                 targets = sorted(d["IP"] for d in lan)
                 if targets:
-                    target = st.selectbox(
-                        "Equipo local objetivo",
-                        targets,
-                        key="port_target",
+                    target = st.selectbox("Equipo local objetivo", targets, key="port_target")
+                    profile = st.selectbox(
+                        "Perfil de escaneo",
+                        ["Extendidos (Top 100)", "Comunes (12)", "Personalizado"],
+                        key="port_profile",
                     )
+                    custom_ports = ""
+                    if profile == "Personalizado":
+                        custom_ports = st.text_input(
+                            "Puertos (ej. 22,80,443,8000-8100)",
+                            key="port_custom",
+                            placeholder="22,80,443",
+                        )
                     if st.button(
-                        "Comprobar 12 puertos TCP comunes",
+                        "Escanear puertos",
                         type="primary",
                         icon=":material/troubleshoot:",
                         disabled=job["running"],
@@ -632,21 +665,77 @@ def render_security(monitor):
                         width="stretch",
                     ):
                         try:
-                            engine.start_port_check(target)
+                            selected_profile = profile
+                            if profile == "Personalizado":
+                                ports = []
+                                for part in custom_ports.split(","):
+                                    part = part.strip()
+                                    if not part:
+                                        continue
+                                    if "-" in part:
+                                        a, b = part.split("-", 1)
+                                        start, end = int(a), int(b)
+                                        if start < 1 or end > 65535 or start > end or end - start > 1024:
+                                            raise ValueError("Rango inválido. Usa 1-65535 y rangos de hasta 1024 puertos.")
+                                        ports.extend(range(start, end + 1))
+                                    else:
+                                        pv = int(part)
+                                        if pv < 1 or pv > 65535:
+                                            raise ValueError("Puerto fuera de rango 1-65535.")
+                                        ports.append(pv)
+                                ports = list(dict.fromkeys(ports))[:1024]
+                                if not ports:
+                                    raise ValueError("Indica al menos un puerto válido.")
+                                selected_profile = "Personalizado"
+                            engine.start_port_check(target, selected_profile, ports=ports if selected_profile == "Personalizado" else None)
                             st.rerun()
                         except (ValueError, OSError) as exc:
                             st.error(str(exc), icon=":material/error:")
                     st.caption(
-                        "Realiza conexiones TCP estándar sin autenticación ni payloads. "
-                        "Puede quedar registrado en el equipo objetivo; sin respuesta no garantiza puerto cerrado."
+                        "Escaneo TCP activo solo bajo demanda. 'Abierto' indica exposición, no vulnerabilidad confirmada ni CVE. "
+                        "Un escaneo completo 1-65535 es muy lento/ruidoso; usa perfiles acotados."
                     )
                 else:
                     st.caption("Detecta al menos un equipo LAN para ejecutar comprobaciones de puertos.")
 
+        scans = snap.get("port_scans", {})
+        vuln_rows = []
+        for ip, scan in scans.items():
+            exposure = scan.get("exposure", {})
+            for row in scan.get("results", []):
+                if row.get("Estado") == "Abierto":
+                    vuln_rows.append({
+                        "IP": ip, "Exposicion": exposure.get("level", ""), "Score": exposure.get("score", 0),
+                        "Puerto": row["Puerto"], "Servicio": row.get("Servicio", ""), "Riesgo": row.get("Riesgo", ""),
+                        "Posibles_ataques": ", ".join(row.get("Posibles_ataques", [])), "Nota": row.get("Nota", ""),
+                    })
+        if vuln_rows:
+            with st.container(border=True):
+                st.markdown("**:material/gpp_maybe: Dispositivos vulnerables/expuestos**")
+                vuln_df = pd.DataFrame(vuln_rows).sort_values(["Score", "IP", "Puerto"], ascending=[False, True, True])
+                only_high = st.toggle("Solo Muy expuesto/Expuesto", value=True, key="only_high_exposure")
+                if only_high:
+                    vuln_df = vuln_df[vuln_df["Exposicion"].isin(["Muy expuesto", "Expuesto"])]
+                st.dataframe(
+                    vuln_df,
+                    hide_index=True,
+                    width="stretch",
+                    column_config={"Puerto": st.column_config.NumberColumn("Puerto", format="%d"), "Score": st.column_config.NumberColumn("Score", format="%d")},
+                )
+
         if snap["ports"]:
             with st.container(border=True):
-                st.markdown("**:material/list_alt: Resultados de comprobación TCP**")
-                st.dataframe(frame(snap["ports"]), hide_index=True, width="stretch")
+                ports_df = frame(snap["ports"])
+                open_df = ports_df[ports_df["Estado"] == "Abierto"] if "Estado" in ports_df else ports_df
+                st.markdown(f"**:material/list_alt: Resultados del último escaneo TCP** ({len(open_df)} abiertos / {len(ports_df)} probados)")
+                if not open_df.empty:
+                    st.warning("Puertos abiertos detectados. Revisa servicio, necesidad, parcheo y exposición. 'Abierto' no confirma vulnerabilidad.", icon=":material/warning:")
+                st.dataframe(
+                    ports_df,
+                    hide_index=True,
+                    width="stretch",
+                    column_config={"Puerto": st.column_config.NumberColumn("Puerto", format="%d")},
+                )
 
     with dns_tab:
         with st.container(border=True):
